@@ -21,6 +21,22 @@ import (
 	"github.com/boneskull/gh-stack/internal/tree"
 )
 
+func TestCreatedPRMessage(t *testing.T) {
+	client := github.NewClientWithREST(nil, "boneskull", "derp")
+	const url = "https://github.com/boneskull/derp/pull/1234"
+	for _, styled := range []bool{false, true} {
+		s := style.NewWithColor(styled)
+		label := "PR #1234 (" + url + ")"
+		if styled {
+			label = "\x1b]8;;" + url + "\x1b\\PR #1234\x1b]8;;\x1b\\"
+		}
+		want := s.SuccessIcon() + " Created " + label + " for " + s.Branch("feature")
+		if got := createdPRMessage(s, client, 1234, "feature"); got != want {
+			t.Errorf("styled=%t: got %q, want %q", styled, got, want)
+		}
+	}
+}
+
 func TestUnwrapParagraphs(t *testing.T) {
 	tests := []struct {
 		name string
