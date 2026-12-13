@@ -275,6 +275,9 @@ PRs targeting non-trunk branches are created as drafts. When a PR's base changes
 
 Use `--from` to limit the scope to a subtree instead of the full stack. A bare `--from` (no value) starts from the current branch, preserving the pre-v0.x behavior.
 
+> [!WARNING]
+> If a tracked PR is closed or merged, `submit` offers to stop tracking its branch and all descendants before pushing. With `--yes`, it removes tracking for the entire subtree without confirmation, even with `--current`. The Git branches stay intact.
+
 If a rebase conflict occurs, resolve it and run `gh stack continue`.
 
 #### submit Flags

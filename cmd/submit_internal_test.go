@@ -742,3 +742,250 @@ func TestOrphanMergedBranchClearsPRBase(t *testing.T) {
 		t.Errorf("expected stackParent to be removed after orphanMergedBranch, got %q", v)
 	}
 }
+
+func setupSubmitStack(t *testing.T) (*config.Config, *git.Git, *tree.Node) {
+	t.Helper()
+	cfg, dir := setupTestRepoWithDir(t)
+	g := git.New(dir)
+	trunk, branchErr := g.CurrentBranch()
+	if branchErr != nil {
+		t.Fatal(branchErr)
+	}
+	if err := cfg.SetTrunk(trunk); err != nil {
+		t.Fatal(err)
+	}
+	for i, branch := range []struct{ name, parent string }{
+		{"base", trunk},
+		{"middle", "base"},
+		{"child-a", "middle"},
+		{"grandchild", "child-a"},
+		{"child-b", "middle"},
+		{"sibling", "base"},
+	} {
+		if err := errors.Join(
+			g.CreateBranchAt(branch.name, "HEAD"),
+			cfg.SetParent(branch.name, branch.parent),
+			cfg.SetPR(branch.name, i+1),
+			cfg.SetForkPoint(branch.name, "fork"),
+			cfg.SetPRBase(branch.name, branch.parent),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := tree.Build(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, g, root
+}
+
+func assertSubmitOrphaned(t *testing.T, cfg *config.Config, g *git.Git, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		_, parentErr := cfg.GetParent(name)
+		_, prErr := cfg.GetPR(name)
+		_, forkErr := cfg.GetForkPoint(name)
+		_, baseErr := cfg.GetPRBase(name)
+		if !errors.Is(parentErr, config.ErrBranchNotTracked) || !errors.Is(prErr, config.ErrNoPR) ||
+			!errors.Is(forkErr, config.ErrNoForkPoint) || !errors.Is(baseErr, config.ErrNoPRBase) {
+			t.Errorf("%s still has stack metadata", name)
+		}
+		if !g.BranchExists(name) {
+			t.Errorf("missing Git branch %s", name)
+		}
+	}
+}
+
+func TestSubmitOrphanSubtree(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		current, yes bool
+		opts         SubmitOptions
+	}{
+		{name: "update", opts: SubmitOptions{UpdateOnly: true}},
+		{name: "current", current: true},
+		{name: "yes", yes: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, g, root := setupSubmitStack(t)
+			s := style.NewWithColor(false)
+			branches := tree.GetDescendants(root)
+			base, sibling := tree.FindNode(root, "base"), tree.FindNode(root, "sibling")
+			wantBranches := []*tree.Node{base, sibling}
+			wantLookups := []int{1, 2, 6}
+			if tt.current {
+				branches = []*tree.Node{tree.FindNode(root, "middle")}
+				wantBranches = nil
+				wantLookups = []int{2}
+			}
+			var lookups []int
+			checkCleanup := func() {
+				t.Helper()
+				assertSubmitOrphaned(t, cfg, g, "middle", "child-a", "grandchild", "child-b")
+			}
+			getPR := func(number int) (*github.PR, error) {
+				lookups = append(lookups, number)
+				switch number {
+				case 2:
+					return &github.PR{State: "closed"}, nil
+				case 6:
+					checkCleanup() // Must happen before processing the sibling.
+				}
+				return &github.PR{State: "open"}, nil
+			}
+			var prompts []string
+			confirm := func(question string, defaultValue bool) (bool, error) {
+				if defaultValue {
+					t.Error("expected default no")
+				}
+				prompts = append(prompts, question)
+				return true, nil
+			}
+			kept, closed, err := checkSubmitPRs(cfg, branches, tt.yes, true, getPR, confirm, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPrompts := []string{"PR #2 for middle is closed. Stop tracking middle, child-a, grandchild, child-b?"}
+			if tt.yes {
+				wantPrompts = nil
+			}
+			if !slices.Equal(prompts, wantPrompts) || !slices.Equal(lookups, wantLookups) {
+				t.Errorf("prompts %q, lookups %v, want %q, %v", prompts, lookups, wantPrompts, wantLookups)
+			}
+			if tt.current {
+				checkCleanup()
+			}
+			if !slices.Equal(tree.GetDescendants(root), []*tree.Node{base, sibling}) {
+				t.Errorf("unexpected stack comment tree:\n%s", tree.FormatTree(root, tree.FormatOptions{}))
+			}
+			if !slices.Equal(kept, wantBranches) {
+				t.Fatalf("unexpected push candidates: %v", kept)
+			}
+			decisions := planPRDecisions(g, cfg, nil, root.Name, kept, tt.opts, closed, s)
+			if len(decisions) != len(wantBranches) {
+				t.Fatalf("got %d PR decisions, want %d", len(decisions), len(wantBranches))
+			}
+			for i, d := range decisions {
+				if d.node != wantBranches[i] || d.action != prActionUpdate || d.prNum != wantBranches[i].PR {
+					t.Errorf("unexpected PR decision: %+v", d)
+				}
+			}
+		})
+	}
+}
+
+func TestSubmitOrphanMergedLeaf(t *testing.T) {
+	cfg, g, root := setupSubmitStack(t)
+	leaf := tree.FindNode(root, "sibling")
+	getPR := func(int) (*github.PR, error) { return &github.PR{Merged: true}, nil }
+	var prompts []string
+	confirm := func(question string, _ bool) (bool, error) {
+		prompts = append(prompts, question)
+		return true, nil
+	}
+	kept, _, err := checkSubmitPRs(cfg, []*tree.Node{leaf}, false, true, getPR, confirm, style.NewWithColor(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(prompts, []string{"PR #6 for sibling is merged. Stop tracking sibling?"}) || len(kept) != 0 {
+		t.Fatalf("prompts %q, kept %v", prompts, kept)
+	}
+	assertSubmitOrphaned(t, cfg, g, "sibling")
+}
+
+func TestSubmitKeepTrackedPR(t *testing.T) {
+	promptErr := errors.New("prompt interrupted")
+	for _, tt := range []struct {
+		name                  string
+		interactive           bool
+		lookupErr, confirmErr error
+		wantPrompts           int
+	}{
+		{name: "decline", interactive: true, wantPrompts: 1},
+		{name: "noninteractive"},
+		{name: "lookup failure", interactive: true, lookupErr: errors.New("HTTP 422")},
+		{name: "prompt error", interactive: true, confirmErr: promptErr, wantPrompts: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, g, root := setupSubmitStack(t)
+			s := style.NewWithColor(false)
+			var lookups []int
+			getPR := func(number int) (*github.PR, error) {
+				lookups = append(lookups, number)
+				if number == 2 {
+					if tt.lookupErr != nil {
+						return nil, tt.lookupErr
+					}
+					return &github.PR{State: "closed"}, nil
+				}
+				return &github.PR{State: "open"}, nil
+			}
+			prompts := 0
+			confirm := func(string, bool) (bool, error) {
+				prompts++
+				return false, tt.confirmErr
+			}
+			kept, closed, err := checkSubmitPRs(cfg, tree.GetDescendants(root), false, tt.interactive, getPR, confirm, s)
+			if !errors.Is(err, tt.confirmErr) || prompts != tt.wantPrompts {
+				t.Fatalf("got %v, %d prompts, want %v, %d prompts", err, prompts, tt.confirmErr, tt.wantPrompts)
+			}
+			parent, _ := cfg.GetParent("middle")
+			pr, _ := cfg.GetPR("middle")
+			fork, _ := cfg.GetForkPoint("middle")
+			base, _ := cfg.GetPRBase("middle")
+			if parent != "base" || pr != 2 || fork != "fork" || base != "base" {
+				t.Error("changed tracking for middle")
+			}
+			if tt.confirmErr != nil {
+				if !slices.Equal(lookups, []int{1, 2}) {
+					t.Errorf("continued after prompt error: %v", lookups)
+				}
+				return
+			}
+			if !slices.Equal(lookups, []int{1, 2, 3, 4, 5, 6}) || !slices.Equal(kept, tree.GetDescendants(root)) {
+				t.Fatalf("expected entire stack, got lookups %v and branches %v", lookups, kept)
+			}
+			decisions := planPRDecisions(g, cfg, nil, root.Name, kept, SubmitOptions{}, closed, s)
+			applyMustPushForSkippedAncestors(decisions)
+			for _, d := range decisions {
+				if d.node.Name == "middle" && tt.lookupErr == nil {
+					if d.action != prActionSkip || !d.pushAnyway {
+						t.Error("expected to skip closed PR but push its branch as a base")
+					}
+				} else if d.action != prActionUpdate {
+					t.Errorf("expected normal update for %s", d.node.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestSubmitSkipsPRLookup(t *testing.T) {
+	cfg, dir := setupTestRepoWithDir(t)
+	setupBranches(t, dir, cfg)
+	root, err := tree.Build(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A local bare origin exercises push-only without a GitHub repository.
+	origin := t.TempDir()
+	if err := exec.Command("git", "init", "--bare", origin).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "-C", dir, "remote", "add", "origin", origin).Run(); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	g := git.New(dir)
+	for _, opts := range []SubmitOptions{{DryRun: true}, {PushOnly: true}} {
+		if err := doSubmitPushAndPR(g, cfg, root, tree.GetDescendants(root), opts, style.New()); err != nil {
+			t.Fatal(err)
+		}
+		if pr, err := cfg.GetPR("feature-a"); err != nil || pr != 42 {
+			t.Errorf("tracking changed for %+v", opts)
+		}
+		if g.RemoteBranchExists("feature-a") != opts.PushOnly {
+			t.Errorf("unexpected remote branch state for %+v", opts)
+		}
+	}
+}
