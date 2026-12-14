@@ -23,6 +23,7 @@ import (
 	"github.com/boneskull/gh-stack/internal/state"
 	"github.com/boneskull/gh-stack/internal/style"
 	"github.com/boneskull/gh-stack/internal/tree"
+	"github.com/boneskull/gh-stack/internal/undo"
 )
 
 func TestUnwrapParagraphs(t *testing.T) {
@@ -1229,5 +1230,203 @@ func TestSubmitYesResumedDecisions(t *testing.T) {
 				t.Errorf("promptMarkPRReady checked interactive = %v, want %v", readyChecked, tt.wantPrompt)
 			}
 		})
+	}
+}
+
+func TestSubmitCurrentUndoRestoresOrphanedDescendants(t *testing.T) {
+	resetSubmitFlags(t)
+	oldUndoForce := undoForce
+	oldUndoDryRun := undoDryRun
+	t.Cleanup(func() {
+		undoForce = oldUndoForce
+		undoDryRun = oldUndoDryRun
+	})
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commitFile := func(dir, name, content, msg string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(dir, "add", name)
+		runGit(dir, "commit", "-m", msg)
+		return runGit(dir, "rev-parse", "HEAD")
+	}
+
+	cfg, dir := setupTestRepoWithDir(t)
+	g := git.New(dir)
+	trunk, err := g.CurrentBranch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cfg.SetTrunk(trunk); err != nil {
+		t.Fatal(err)
+	}
+
+	origin := t.TempDir()
+	runGit(origin, "init", "--bare")
+	runGit(dir, "remote", "add", "origin", origin)
+
+	type branchSpec struct {
+		name      string
+		parent    string
+		pr        int
+		forkPoint string
+		tip       string
+	}
+	specs := []branchSpec{
+		{name: "base", parent: trunk, pr: 1},
+		{name: "middle", parent: "base", pr: 2},
+		{name: "child-a", parent: "middle", pr: 3},
+		{name: "grandchild", parent: "child-a", pr: 4},
+		{name: "child-b", parent: "middle", pr: 5},
+		{name: "sibling", parent: "base", pr: 6},
+	}
+	byName := make(map[string]*branchSpec, len(specs))
+	for i := range specs {
+		spec := &specs[i]
+		runGit(dir, "checkout", spec.parent)
+		spec.forkPoint = runGit(dir, "rev-parse", "HEAD")
+		runGit(dir, "checkout", "-b", spec.name)
+		spec.tip = commitFile(dir, spec.name+".txt", spec.name+"\n", spec.name+" work")
+		if err = errors.Join(
+			cfg.SetParent(spec.name, spec.parent),
+			cfg.SetPR(spec.name, spec.pr),
+			cfg.SetForkPoint(spec.name, spec.forkPoint),
+			cfg.SetPRBase(spec.name, spec.parent),
+		); err != nil {
+			t.Fatal(err)
+		}
+		byName[spec.name] = spec
+	}
+
+	// Advance base so middle needs restacking and descendants would too if selected.
+	runGit(dir, "checkout", "base")
+	commitFile(dir, "base-update.txt", "updated\n", "advance base")
+	runGit(dir, "checkout", "middle")
+
+	t.Chdir(dir)
+	submitCurrentOnlyFlag = true
+	submitPushOnlyFlag = true
+
+	if err = runSubmit(nil, nil); err != nil {
+		t.Fatalf("runSubmit --current failed: %v", err)
+	}
+
+	// Only middle should be restacked and pushed; descendants stay out of selection.
+	middleAfterSubmit, err := g.GetTip("middle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if middleAfterSubmit == byName["middle"].tip {
+		t.Fatal("expected middle to be restacked onto updated base")
+	}
+	if !g.RemoteBranchExists("middle") {
+		t.Error("expected middle to be pushed to origin")
+	}
+	for _, name := range []string{"child-a", "grandchild", "child-b", "sibling"} {
+		tip, tipErr := g.GetTip(name)
+		if tipErr != nil {
+			t.Fatal(tipErr)
+		}
+		if tip != byName[name].tip {
+			t.Errorf("expected %s not to be restacked (got %s, want %s)", name, tip, byName[name].tip)
+		}
+		if g.RemoteBranchExists(name) {
+			t.Errorf("expected %s not to be pushed with --current", name)
+		}
+	}
+
+	// Undo snapshot saved before restack must include middle and its descendants only.
+	snap, _, err := undo.LoadLatest(g.GetGitDir())
+	if err != nil {
+		t.Fatalf("undo.LoadLatest failed: %v", err)
+	}
+	for _, name := range []string{"middle", "child-a", "grandchild", "child-b"} {
+		if _, ok := snap.Branches[name]; !ok {
+			t.Errorf("expected undo snapshot to include %s", name)
+		}
+	}
+	for _, name := range []string{"base", "sibling"} {
+		if _, ok := snap.Branches[name]; ok {
+			t.Errorf("expected undo snapshot not to include unrelated branch %s", name)
+		}
+	}
+
+	// Simulate closed-PR orphaning for --current, which orphans middle and its descendants.
+	root, err := tree.Build(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	middleNode := tree.FindNode(root, "middle")
+	kept, _, err := checkSubmitPRs(
+		cfg,
+		[]*tree.Node{middleNode},
+		true,
+		false,
+		func(int) (*github.PR, error) { return &github.PR{State: "closed"}, nil },
+		nil,
+		style.NewWithColor(false),
+	)
+	if err != nil {
+		t.Fatalf("checkSubmitPRs failed: %v", err)
+	}
+	if len(kept) != 0 {
+		t.Fatalf("expected middle to be removed from kept branches, got %v", kept)
+	}
+	assertSubmitOrphaned(t, cfg, g, "middle", "child-a", "grandchild", "child-b")
+
+	// Undo must restore middle's pre-restack tip and tracking for middle and all descendants.
+	undoForce = true
+	undoDryRun = false
+	if err = runUndo(nil, nil); err != nil {
+		t.Fatalf("runUndo failed: %v", err)
+	}
+
+	for _, name := range []string{"middle", "child-a", "grandchild", "child-b"} {
+		want := byName[name]
+		tip, tipErr := g.GetTip(name)
+		if tipErr != nil {
+			t.Fatalf("GetTip(%s): %v", name, tipErr)
+		}
+		if tip != want.tip {
+			t.Errorf("%s tip = %s, want %s", name, tip, want.tip)
+		}
+		parent, parentErr := cfg.GetParent(name)
+		if parentErr != nil || parent != want.parent {
+			t.Errorf("%s parent = (%q, %v), want (%q, nil)", name, parent, parentErr, want.parent)
+		}
+		pr, prErr := cfg.GetPR(name)
+		if prErr != nil || pr != want.pr {
+			t.Errorf("%s PR = (%d, %v), want (%d, nil)", name, pr, prErr, want.pr)
+		}
+		forkPoint, forkErr := cfg.GetForkPoint(name)
+		if forkErr != nil || forkPoint != want.forkPoint {
+			t.Errorf("%s forkPoint = (%q, %v), want (%q, nil)", name, forkPoint, forkErr, want.forkPoint)
+		}
+	}
+
+	restoredRoot, err := tree.Build(cfg)
+	if err != nil {
+		t.Fatalf("tree.Build after undo: %v", err)
+	}
+	restoredMiddle := tree.FindNode(restoredRoot, "middle")
+	if restoredMiddle == nil {
+		t.Fatal("expected middle back in tree after undo")
+	}
+	var restoredDesc []string
+	for _, n := range tree.GetDescendants(restoredMiddle) {
+		restoredDesc = append(restoredDesc, n.Name)
+	}
+	if !slices.Equal(restoredDesc, []string{"child-a", "grandchild", "child-b"}) {
+		t.Errorf("restored descendants = %v, want [child-a grandchild child-b]", restoredDesc)
 	}
 }

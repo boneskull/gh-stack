@@ -198,8 +198,15 @@ func runSubmit(cmd *cobra.Command, args []string) error {
 	// Save undo snapshot (unless dry-run)
 	var stashRef string
 	if !submitDryRunFlag {
+		snapshotBranches := branches
+		if submitCurrentOnlyFlag {
+			// Orphaning a closed/merged PR on the current branch also orphans
+			// its descendants, so snapshot them before restack without adding
+			// them to the submit selection.
+			snapshotBranches = append([]*tree.Node{branches[0]}, tree.GetDescendants(branches[0])...)
+		}
 		var saveErr error
-		stashRef, saveErr = saveUndoSnapshot(g, cfg, branches, nil, "submit", "gh stack submit", s)
+		stashRef, saveErr = saveUndoSnapshot(g, cfg, snapshotBranches, nil, "submit", "gh stack submit", s)
 		if saveErr != nil {
 			fmt.Printf("%s could not save undo state: %v\n", s.WarningIcon(), saveErr)
 		}
