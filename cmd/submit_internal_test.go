@@ -7,9 +7,12 @@
 package cmd
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +20,7 @@ import (
 	"github.com/boneskull/gh-stack/internal/config"
 	"github.com/boneskull/gh-stack/internal/git"
 	"github.com/boneskull/gh-stack/internal/github"
+	"github.com/boneskull/gh-stack/internal/state"
 	"github.com/boneskull/gh-stack/internal/style"
 	"github.com/boneskull/gh-stack/internal/tree"
 )
@@ -987,5 +991,243 @@ func TestSubmitSkipsPRLookup(t *testing.T) {
 		if g.RemoteBranchExists("feature-a") != opts.PushOnly {
 			t.Errorf("unexpected remote branch state for %+v", opts)
 		}
+	}
+}
+
+func resetSubmitFlags(t *testing.T) {
+	t.Helper()
+	oldDryRun := submitDryRunFlag
+	oldCurrentOnly := submitCurrentOnlyFlag
+	oldUpdateOnly := submitUpdateOnlyFlag
+	oldPushOnly := submitPushOnlyFlag
+	oldYes := submitYesFlag
+	oldWeb := submitWebFlag
+	oldFrom := submitFromFlag
+	oldNoUpdateRefs := submitNoUpdateRefsFlag
+	t.Cleanup(func() {
+		submitDryRunFlag = oldDryRun
+		submitCurrentOnlyFlag = oldCurrentOnly
+		submitUpdateOnlyFlag = oldUpdateOnly
+		submitPushOnlyFlag = oldPushOnly
+		submitYesFlag = oldYes
+		submitWebFlag = oldWeb
+		submitFromFlag = oldFrom
+		submitNoUpdateRefsFlag = oldNoUpdateRefs
+	})
+	submitDryRunFlag = false
+	submitCurrentOnlyFlag = false
+	submitUpdateOnlyFlag = false
+	submitPushOnlyFlag = false
+	submitYesFlag = false
+	submitWebFlag = false
+	submitFromFlag = ""
+	submitNoUpdateRefsFlag = false
+}
+
+func TestSubmitContinuePreservesYesFlag(t *testing.T) {
+	runGit := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_EDITOR=cat")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commitFiles := func(t *testing.T, dir, msg string, files map[string]string) string {
+		t.Helper()
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, dir, "add", name)
+		}
+		runGit(t, dir, "commit", "-m", msg)
+		return runGit(t, dir, "rev-parse", "HEAD")
+	}
+
+	tests := []struct {
+		name    string
+		yes     bool
+		legacy  bool
+		wantYes bool
+	}{
+		{name: "saved_yes_true", yes: true, wantYes: true},
+		{name: "saved_yes_false", yes: false, wantYes: false},
+		{name: "legacy_state_defaults_false", yes: false, legacy: true, wantYes: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetSubmitFlags(t)
+			t.Setenv("GIT_EDITOR", "cat")
+
+			cfg, dir := setupTestRepoWithDir(t)
+			runGit(t, dir, "config", "core.editor", "cat")
+			g := git.New(dir)
+			trunk, err := g.CurrentBranch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			origin := t.TempDir()
+			runGit(t, origin, "init", "--bare")
+			runGit(t, dir, "remote", "add", "origin", origin)
+
+			baseTip := commitFiles(t, dir, "base files", map[string]string{"a.txt": "base-a\n", "b.txt": "base-b\n"})
+
+			runGit(t, dir, "checkout", "-b", "feat-a")
+			featATip := commitFiles(t, dir, "feat-a work", map[string]string{"a.txt": "feat-a\n"})
+			runGit(t, dir, "checkout", "-b", "feat-b")
+			commitFiles(t, dir, "feat-b work", map[string]string{"b.txt": "feat-b\n"})
+
+			if err = errors.Join(
+				cfg.SetTrunk(trunk),
+				cfg.SetParent("feat-a", trunk),
+				cfg.SetForkPoint("feat-a", baseTip),
+				cfg.SetParent("feat-b", "feat-a"),
+				cfg.SetForkPoint("feat-b", featATip),
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			// Advance trunk on both files so feat-a and feat-b hit sequential conflicts.
+			runGit(t, dir, "checkout", trunk)
+			commitFiles(t, dir, "trunk conflicts", map[string]string{"a.txt": "trunk-a\n", "b.txt": "trunk-b\n"})
+			runGit(t, dir, "push", "-u", "origin", trunk)
+
+			t.Chdir(dir)
+			submitYesFlag = tt.yes
+			submitPushOnlyFlag = true
+
+			if err = runSubmit(nil, nil); !errors.Is(err, ErrConflict) {
+				t.Fatalf("runSubmit: got %v, want ErrConflict", err)
+			}
+			st, err := state.Load(g.GetGitDir())
+			if err != nil {
+				t.Fatalf("state.Load after conflict 1: %v", err)
+			}
+			if st.Operation != state.OperationSubmit || st.Current != "feat-a" || st.Yes != tt.wantYes {
+				t.Fatalf("conflict 1 state = %+v, want submit/feat-a/yes=%v", st, tt.wantYes)
+			}
+
+			if tt.legacy {
+				legacyRaw, mErr := json.Marshal(map[string]any{
+					"current":       st.Current,
+					"pending":       st.Pending,
+					"original_head": st.OriginalHead,
+					"operation":     st.Operation,
+					"push_only":     st.PushOnly,
+					"branches":      st.Branches,
+					"update_refs":   st.UpdateRefs,
+				})
+				if mErr != nil {
+					t.Fatal(mErr)
+				}
+				if wErr := os.WriteFile(filepath.Join(g.GetGitDir(), "STACK_CASCADE_STATE"), legacyRaw, 0644); wErr != nil {
+					t.Fatal(wErr)
+				}
+			}
+
+			// Flip global flag to verify continue uses persisted state, not submitYesFlag.
+			submitYesFlag = !tt.wantYes
+
+			if err = os.WriteFile(filepath.Join(dir, "a.txt"), []byte("resolved-a\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, dir, "add", "a.txt")
+			if err = runContinue(nil, nil); !errors.Is(err, ErrConflict) {
+				t.Fatalf("first runContinue: got %v, want ErrConflict", err)
+			}
+			st2, err := state.Load(g.GetGitDir())
+			if err != nil {
+				t.Fatalf("state.Load after conflict 2: %v", err)
+			}
+			if st2.Current != "feat-b" || st2.Yes != tt.wantYes {
+				t.Fatalf("conflict 2 state = %+v, want feat-b/yes=%v", st2, tt.wantYes)
+			}
+
+			if err = os.WriteFile(filepath.Join(dir, "b.txt"), []byte("resolved-b\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, dir, "add", "b.txt")
+			if err = runContinue(nil, nil); err != nil {
+				t.Fatalf("second runContinue failed: %v", err)
+			}
+			if state.Exists(g.GetGitDir()) {
+				t.Error("expected state file to be removed after continue")
+			}
+			if !g.RemoteBranchExists("feat-a") || !g.RemoteBranchExists("feat-b") {
+				t.Error("expected resumed submit to push feat-a and feat-b")
+			}
+		})
+	}
+}
+
+func TestSubmitYesResumedDecisions(t *testing.T) {
+	tests := []struct {
+		name       string
+		yes        bool
+		globalYes  bool
+		wantPrompt bool
+	}{
+		{name: "explicit_yes_ignores_false_global", yes: true, globalYes: false, wantPrompt: false},
+		{name: "explicit_no_ignores_true_global", yes: false, globalYes: true, wantPrompt: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetSubmitFlags(t)
+			submitYesFlag = tt.globalYes
+			s := style.NewWithColor(false)
+
+			// 1. Closed/merged PR orphan check.
+			cfg, g, root := setupSubmitStack(t)
+			orphanPrompts := 0
+			getPR := func(num int) (*github.PR, error) {
+				if num == 2 {
+					return &github.PR{State: "closed"}, nil
+				}
+				return &github.PR{State: "open"}, nil
+			}
+			confirm := func(string, bool) (bool, error) {
+				orphanPrompts++
+				return false, nil
+			}
+			if _, _, err := checkSubmitPRs(cfg, tree.GetDescendants(root), tt.yes, true, getPR, confirm, s); err != nil {
+				t.Fatalf("checkSubmitPRs: %v", err)
+			}
+			if (orphanPrompts > 0) != tt.wantPrompt {
+				t.Errorf("checkSubmitPRs prompted = %v, want %v", orphanPrompts > 0, tt.wantPrompt)
+			}
+			if tt.yes {
+				assertSubmitOrphaned(t, cfg, g, "middle", "child-a", "grandchild", "child-b")
+			} else if _, err := cfg.GetParent("middle"); err != nil {
+				t.Errorf("expected middle to remain tracked when prompt declined: %v", err)
+			}
+
+			// 2. PR details prompt.
+			detailsChecked := false
+			title, body, skipped, err := promptForPRDetails("feat-a", "default title", "default body", tt.yes, func() bool {
+				detailsChecked = true
+				return false
+			}, s)
+			if err != nil || skipped || title != "default title" || body != "default body" {
+				t.Fatalf("promptForPRDetails = (%q, %q, %v, %v)", title, body, skipped, err)
+			}
+			if detailsChecked != tt.wantPrompt {
+				t.Errorf("promptForPRDetails checked interactive = %v, want %v", detailsChecked, tt.wantPrompt)
+			}
+
+			// 3. Draft PR ready-for-review prompt (shared by update and adopt paths).
+			readyChecked := false
+			promptMarkPRReady(nil, 10, "feat-a", "main", tt.yes, func() bool {
+				readyChecked = true
+				return false
+			}, s)
+			if readyChecked != tt.wantPrompt {
+				t.Errorf("promptMarkPRReady checked interactive = %v, want %v", readyChecked, tt.wantPrompt)
+			}
+		})
 	}
 }

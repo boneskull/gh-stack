@@ -32,6 +32,10 @@ type RestackState struct {
 	Web bool `json:"web,omitempty"`
 	// PushOnly (submit only) - if true, skip PR creation/update phase entirely
 	PushOnly bool `json:"push_only,omitempty"`
+	// Yes (submit only) - if true, auto-generate PR details, auto-orphan
+	// closed/merged PR subtrees, and skip interactive prompts during submit.
+	// False (zero value) is the default for older state files.
+	Yes bool `json:"yes,omitempty"`
 	// Branches (submit only) - the complete list of branches being submitted.
 	// Used to rebuild the full set for push/PR phases after restack completes.
 	Branches []string `json:"branches,omitempty"`
