@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/boneskull/gh-stack/internal/config"
@@ -74,7 +75,7 @@ type prDecision struct {
 	// pushAnyway is true when action is prActionSkip but a descendant branch
 	// will get a PR, so the branch must still exist on the remote as a base.
 	pushAnyway bool
-	// skipReason is set when action is prActionSkip ("update" or "user").
+	// skipReason is set when action is prActionSkip ("update", "closed" or "user").
 	skipReason string
 }
 
@@ -83,7 +84,7 @@ func init() {
 	submitCmd.Flags().BoolVarP(&submitCurrentOnlyFlag, "current", "c", false, "only submit current branch, not descendants")
 	submitCmd.Flags().BoolVarP(&submitUpdateOnlyFlag, "update", "u", false, "only update existing PRs, don't create new ones")
 	submitCmd.Flags().BoolVarP(&submitPushOnlyFlag, "skip-prs", "s", false, "skip PR creation/update, only restack and push")
-	submitCmd.Flags().BoolVarP(&submitYesFlag, "yes", "y", false, "skip interactive prompts and use auto-generated title/description for PRs")
+	submitCmd.Flags().BoolVarP(&submitYesFlag, "yes", "y", false, "auto-generate PR details and orphan branches with closed or merged PRs and all their descendants")
 	submitCmd.Flags().BoolVar(&submitWebFlag, "web", false, "open newly created PRs in web browser")
 	submitCmd.Flags().StringVarP(&submitFromFlag, "from", "f", "", "submit from this branch toward leaves (default: entire stack; bare --from = current branch)")
 	submitCmd.Flags().Lookup("from").NoOptDefVal = "HEAD"
@@ -197,8 +198,15 @@ func runSubmit(cmd *cobra.Command, args []string) error {
 	// Save undo snapshot (unless dry-run)
 	var stashRef string
 	if !submitDryRunFlag {
+		snapshotBranches := branches
+		if submitCurrentOnlyFlag {
+			// Orphaning a closed/merged PR on the current branch also orphans
+			// its descendants, so snapshot them before restack without adding
+			// them to the submit selection.
+			snapshotBranches = append([]*tree.Node{branches[0]}, tree.GetDescendants(branches[0])...)
+		}
 		var saveErr error
-		stashRef, saveErr = saveUndoSnapshot(g, cfg, branches, nil, "submit", "gh stack submit", s)
+		stashRef, saveErr = saveUndoSnapshot(g, cfg, snapshotBranches, nil, "submit", "gh stack submit", s)
 		if saveErr != nil {
 			fmt.Printf("%s could not save undo state: %v\n", s.WarningIcon(), saveErr)
 		}
@@ -212,6 +220,7 @@ func runSubmit(cmd *cobra.Command, args []string) error {
 		UpdateOnly:   submitUpdateOnlyFlag,
 		OpenWeb:      submitWebFlag,
 		PushOnly:     submitPushOnlyFlag,
+		Yes:          submitYesFlag,
 		Branches:     branchNames,
 		StashRef:     stashRef,
 		NoUpdateRefs: submitNoUpdateRefsFlag,
@@ -232,6 +241,7 @@ func runSubmit(cmd *cobra.Command, args []string) error {
 		UpdateOnly: submitUpdateOnlyFlag,
 		OpenWeb:    submitWebFlag,
 		PushOnly:   submitPushOnlyFlag,
+		Yes:        submitYesFlag,
 	}, s)
 
 	// Restore auto-stashed changes after operation completes
@@ -255,6 +265,9 @@ type SubmitOptions struct {
 	OpenWeb bool
 	// PushOnly skips the PR creation/update phase entirely.
 	PushOnly bool
+	// Yes auto-generates PR details, orphans closed/merged PR subtrees,
+	// and skips interactive prompts.
+	Yes bool
 }
 
 // doSubmitPushAndPR handles push and PR creation/update phases.
@@ -262,11 +275,16 @@ type SubmitOptions struct {
 func doSubmitPushAndPR(g *git.Git, cfg *config.Config, root *tree.Node, branches []*tree.Node, opts SubmitOptions, s *style.Style) error {
 	var decisions []*prDecision
 	var ghClient *github.Client
+	var closed map[string]bool
 	if !opts.PushOnly && !opts.DryRun {
-		var clientErr error
-		ghClient, clientErr = github.NewClient()
-		if clientErr != nil {
-			return clientErr
+		var err error
+		ghClient, err = github.NewClient()
+		if err != nil {
+			return err
+		}
+		branches, closed, err = checkSubmitPRs(cfg, branches, opts.Yes, prompt.IsInteractive(), ghClient.GetPR, prompt.Confirm, s)
+		if err != nil {
+			return err
 		}
 	}
 	if !opts.PushOnly {
@@ -274,7 +292,7 @@ func doSubmitPushAndPR(g *git.Git, cfg *config.Config, root *tree.Node, branches
 		if err != nil {
 			return err
 		}
-		decisions = planPRDecisions(g, cfg, ghClient, trunk, branches, opts.DryRun, opts.UpdateOnly, s)
+		decisions = planPRDecisions(g, cfg, ghClient, trunk, branches, opts, closed, s)
 		applyMustPushForSkippedAncestors(decisions)
 	}
 
@@ -321,9 +339,68 @@ func doSubmitPushAndPR(g *git.Git, cfg *config.Config, root *tree.Node, branches
 	return executePRDecisions(g, cfg, root, decisions, ghClient, opts, s)
 }
 
+// checkSubmitPRs walks the parent-first selection before planning or pushing.
+// Closed PRs kept in the stack can still serve as bases for descendant PRs.
+func checkSubmitPRs(cfg *config.Config, branches []*tree.Node, yes, interactive bool,
+	getPR func(int) (*github.PR, error), confirm func(string, bool) (bool, error), s *style.Style,
+) ([]*tree.Node, map[string]bool, error) {
+	orphaned := make(map[string]bool)
+	closed := make(map[string]bool)
+	for _, b := range branches {
+		if orphaned[b.Name] || b.PR == 0 {
+			continue
+		}
+		pr, err := getPR(b.PR)
+		if err != nil {
+			fmt.Printf("%s could not check PR #%d for %s: %v\n", s.WarningIcon(), b.PR, s.Branch(b.Name), err)
+			continue
+		}
+		if !pr.Merged && pr.State != "closed" {
+			continue
+		}
+
+		status := "closed"
+		if pr.Merged {
+			status = "merged"
+		}
+		// Include descendants outside the selection, even for --current.
+		subtree := append([]*tree.Node{b}, tree.GetDescendants(b)...)
+		names := make([]string, len(subtree))
+		for i, node := range subtree {
+			names[i] = s.Branch(node.Name)
+		}
+		message := fmt.Sprintf("PR #%d for %s is %s.", b.PR, names[0], status)
+		accept := yes
+		switch {
+		case yes:
+			fmt.Println(message)
+		case interactive:
+			accept, err = confirm(message+" Stop tracking "+strings.Join(names, ", ")+"?", false)
+			if err != nil {
+				return nil, nil, err
+			}
+		default:
+			fmt.Printf("%s Still tracking %s.\n", message, strings.Join(names, ", "))
+		}
+		if !accept {
+			closed[b.Name] = true
+			continue
+		}
+
+		orphanBranches(cfg, subtree, s)
+		for _, node := range subtree {
+			orphaned[node.Name] = true
+		}
+		// Stack comments use the same tree, so detach the entire subtree.
+		b.Parent.Children = slices.DeleteFunc(b.Parent.Children, func(child *tree.Node) bool { return child == b })
+	}
+	branches = slices.DeleteFunc(branches, func(b *tree.Node) bool { return orphaned[b.Name] })
+	return branches, closed, nil
+}
+
 // planPRDecisions resolves what to do for each branch before any push.
-// When dryRun is true, ghClient may be nil (no GitHub lookups for adopt).
-func planPRDecisions(g *git.Git, cfg *config.Config, ghClient *github.Client, trunk string, branches []*tree.Node, dryRun, updateOnly bool, s *style.Style) []*prDecision {
+// When opts.DryRun is true, ghClient may be nil (no GitHub lookups for adopt).
+func planPRDecisions(g *git.Git, cfg *config.Config, ghClient *github.Client, trunk string, branches []*tree.Node, opts SubmitOptions, closed map[string]bool, s *style.Style) []*prDecision {
 	out := make([]*prDecision, 0, len(branches))
 	for _, b := range branches {
 		parent, _ := cfg.GetParent(b.Name) //nolint:errcheck // empty is fine
@@ -332,14 +409,16 @@ func planPRDecisions(g *git.Git, cfg *config.Config, ghClient *github.Client, tr
 		}
 		existingPR, _ := cfg.GetPR(b.Name) //nolint:errcheck // 0 is fine
 		switch {
+		case closed[b.Name]:
+			out = append(out, &prDecision{node: b, parent: parent, action: prActionSkip, skipReason: "closed"})
 		case existingPR > 0:
 			out = append(out, &prDecision{node: b, parent: parent, action: prActionUpdate, prNum: existingPR})
-		case updateOnly:
+		case opts.UpdateOnly:
 			out = append(out, &prDecision{node: b, parent: parent, action: prActionSkip, skipReason: "update"})
-		case dryRun:
+		case opts.DryRun:
 			out = append(out, planPRDecisionDryRun(g, b, parent, trunk, s))
 		default:
-			out = append(out, planPRDecisionInteractive(g, ghClient, b, parent, trunk, s))
+			out = append(out, planPRDecisionInteractive(g, ghClient, b, parent, trunk, opts.Yes, s))
 		}
 	}
 	return out
@@ -363,7 +442,7 @@ func planPRDecisionDryRun(g *git.Git, b *tree.Node, parent, trunk string, s *sty
 	}
 }
 
-func planPRDecisionInteractive(g *git.Git, ghClient *github.Client, b *tree.Node, parent, trunk string, s *style.Style) *prDecision {
+func planPRDecisionInteractive(g *git.Git, ghClient *github.Client, b *tree.Node, parent, trunk string, yes bool, s *style.Style) *prDecision {
 	branch := b.Name
 	existingPR, err := ghClient.FindPRByHead(branch)
 	if err != nil {
@@ -379,7 +458,7 @@ func planPRDecisionInteractive(g *git.Git, ghClient *github.Client, b *tree.Node
 		fmt.Printf("%s could not generate PR body: %v\n", s.WarningIcon(), bodyErr)
 		defaultBody = ""
 	}
-	title, body, skipped, err := promptForPRDetails(branch, defaultTitle, defaultBody, s)
+	title, body, skipped, err := promptForPRDetails(branch, defaultTitle, defaultBody, yes, prompt.IsInteractive, s)
 	if err != nil {
 		fmt.Printf("%s failed to get PR details for %s: %v\n", s.WarningIcon(), s.Branch(branch), err)
 		return &prDecision{node: b, parent: parent, action: prActionSkip, skipReason: "user"}
@@ -444,6 +523,7 @@ func executePRDecisions(g *git.Git, cfg *config.Config, root *tree.Node, decisio
 		root:           root,
 		trunk:          trunk,
 		remoteBranches: remoteBranches,
+		yes:            opts.Yes,
 		s:              s,
 	}
 
@@ -466,6 +546,8 @@ func executePRDecisions(g *git.Git, cfg *config.Config, root *tree.Node, decisio
 				fmt.Printf("Skipping %s %s\n", s.Branch(b.Name), s.Muted("(no existing PR, --update)"))
 			case "user":
 				fmt.Printf("Skipped PR for %s %s\n", s.Branch(b.Name), s.Muted("(skipped)"))
+			case "closed":
+				fmt.Printf("Skipping PR for %s %s\n", s.Branch(b.Name), s.Muted("(closed or merged)"))
 			}
 		case prActionUpdate:
 			if opts.DryRun {
@@ -479,7 +561,7 @@ func executePRDecisions(g *git.Git, cfg *config.Config, root *tree.Node, decisio
 					fmt.Println(s.Success("ok"))
 					// Check for trunk transition BEFORE persisting the new base, so
 					// isTransitionToTrunk compares against the previous stored value.
-					maybeMarkPRReady(ghClient, cfg, d.prNum, b.Name, parent, trunk, s)
+					maybeMarkPRReady(pCtx, d.prNum, b.Name, parent)
 					_ = cfg.SetPRBase(b.Name, parent) //nolint:errcheck // best effort — used for transition detection only
 					if err := ghClient.GenerateAndPostStackComment(root, b.Name, trunk, d.prNum, remoteBranches); err != nil {
 						fmt.Printf("%s failed to update stack comment for PR #%d: %v\n", s.WarningIcon(), d.prNum, err)
@@ -547,6 +629,7 @@ type prContext struct {
 	root           *tree.Node
 	trunk          string
 	remoteBranches map[string]bool
+	yes            bool
 	s              *style.Style
 }
 
@@ -629,14 +712,14 @@ func toTitleCase(s string) string {
 // If --yes flag is set or not in an interactive terminal (stdin/stdout not TTYs),
 // returns the defaults without prompting.
 // Returns (title, body, skipped, error) where skipped is true if user pressed ESC.
-func promptForPRDetails(branch, defaultTitle, defaultBody string, s *style.Style) (title, body string, skipped bool, err error) {
+func promptForPRDetails(branch, defaultTitle, defaultBody string, yes bool, isInteractive func() bool, s *style.Style) (title, body string, skipped bool, err error) {
 	// Skip prompts if --yes flag is set
-	if submitYesFlag {
+	if yes {
 		return defaultTitle, defaultBody, false, nil
 	}
 
 	// Skip prompts if not interactive
-	if !prompt.IsInteractive() {
+	if !isInteractive() {
 		return defaultTitle, defaultBody, false, nil
 	}
 
@@ -736,7 +819,7 @@ func adoptExistingPRDirect(pCtx prContext, branch, base string, existingPR *gith
 	// We use the live pre-adoption base (existingPR.Base.Ref) here since stored base
 	// metadata may not exist yet for a freshly adopted PR.
 	if existingPR.Draft && base == pCtx.trunk && existingPR.Base.Ref != pCtx.trunk {
-		promptMarkPRReady(pCtx.ghClient, existingPR.Number, branch, pCtx.trunk, pCtx.s)
+		promptMarkPRReady(pCtx.ghClient, existingPR.Number, branch, pCtx.trunk, pCtx.yes, prompt.IsInteractive, pCtx.s)
 	}
 
 	return existingPR.Number, nil
@@ -768,34 +851,34 @@ func isTransitionToTrunk(cfg *config.Config, branch, trunk string) bool {
 // The prompt fires only when the base branch is transitioning to trunk for the first
 // time — i.e., the stored last-known base is not already trunk. This prevents the
 // prompt from appearing on every submit run once the PR already targets trunk.
-func maybeMarkPRReady(ghClient *github.Client, cfg *config.Config, prNumber int, branch, base, trunk string, s *style.Style) {
+func maybeMarkPRReady(pCtx prContext, prNumber int, branch, base string) {
 	// Only relevant if PR now targets trunk
-	if base != trunk {
+	if base != pCtx.trunk {
 		return
 	}
 
 	// Check if PR is a draft
-	pr, err := ghClient.GetPR(prNumber)
+	pr, err := pCtx.ghClient.GetPR(prNumber)
 	if err != nil || !pr.Draft {
 		return
 	}
 
 	// Only prompt when the base is transitioning to trunk this run.
-	if !isTransitionToTrunk(cfg, branch, trunk) {
+	if !isTransitionToTrunk(pCtx.cfg, branch, pCtx.trunk) {
 		return
 	}
 
-	promptMarkPRReady(ghClient, prNumber, branch, trunk, s)
+	promptMarkPRReady(pCtx.ghClient, prNumber, branch, pCtx.trunk, pCtx.yes, prompt.IsInteractive, pCtx.s)
 }
 
 // promptMarkPRReady prompts to publish a draft PR and marks it ready if confirmed.
 // Called when we already know the PR is a draft targeting trunk.
-func promptMarkPRReady(ghClient *github.Client, prNumber int, branch, trunk string, s *style.Style) {
+func promptMarkPRReady(ghClient *github.Client, prNumber int, branch, trunk string, yes bool, isInteractive func() bool, s *style.Style) {
 	fmt.Printf("PR #%d (%s) is a draft and now targets %s.\n", prNumber, s.Branch(branch), s.Branch(trunk))
 
 	// Skip prompt if --yes flag is set or non-interactive
 	shouldMarkReady := false
-	if !submitYesFlag && prompt.IsInteractive() {
+	if !yes && isInteractive() {
 		shouldMarkReady, _ = prompt.Confirm("Mark as ready for review?", false) //nolint:errcheck // default is fine
 	}
 
