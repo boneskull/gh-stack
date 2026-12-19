@@ -23,8 +23,9 @@ var (
 	errGitPath  error
 )
 
-// resolveGitPath finds the git executable using safeexec to prevent PATH injection.
-func resolveGitPath() (string, error) {
+// ResolveGitPath finds the git executable using safeexec to prevent PATH injection.
+// The path and any lookup error are cached for the lifetime of the process.
+func ResolveGitPath() (string, error) {
 	gitPathOnce.Do(func() {
 		gitPath, errGitPath = safeexec.LookPath("git")
 	})
@@ -41,7 +42,7 @@ var (
 // On parse failure (unusual version strings) both values remain zero.
 func initGitVersion() {
 	gitVersionOnce.Do(func() {
-		p, err := resolveGitPath()
+		p, err := ResolveGitPath()
 		if err != nil {
 			return
 		}
@@ -81,7 +82,7 @@ func New(repoPath string) *Git {
 
 // run executes a git command and returns stdout. Stderr is captured for error messages.
 func (g *Git) run(args ...string) (string, error) {
-	gitBin, err := resolveGitPath()
+	gitBin, err := ResolveGitPath()
 	if err != nil {
 		return "", fmt.Errorf("failed to find git: %w", err)
 	}
@@ -105,7 +106,7 @@ func (g *Git) run(args ...string) (string, error) {
 
 // runInteractive executes a git command with stdout/stderr connected to the terminal.
 func (g *Git) runInteractive(args ...string) error {
-	gitBin, err := resolveGitPath()
+	gitBin, err := ResolveGitPath()
 	if err != nil {
 		return fmt.Errorf("failed to find git: %w", err)
 	}

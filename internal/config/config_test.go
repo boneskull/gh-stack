@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/boneskull/gh-stack/internal/config"
+	"github.com/boneskull/gh-stack/internal/git"
 )
 
 func setupTestRepo(t *testing.T) string {
@@ -25,6 +26,45 @@ func setupTestRepo(t *testing.T) string {
 	exec.Command("git", "-C", dir, "config", "user.name", "Test").Run()
 
 	return dir
+}
+
+func TestConfigUsesCachedGitPath(t *testing.T) {
+	dir := setupTestRepo(t)
+	if _, err := git.New(dir).GetResolvedGitDir(); err != nil {
+		t.Fatalf("GetResolvedGitDir failed: %v", err)
+	}
+	t.Setenv("PATH", t.TempDir())
+
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if setErr := cfg.SetTrunk("main"); setErr != nil {
+		t.Fatalf("SetTrunk failed: %v", setErr)
+	}
+	trunk, err := cfg.GetTrunk()
+	if err != nil || trunk != "main" {
+		t.Fatalf("GetTrunk() = %q, %v, want main, nil", trunk, err)
+	}
+
+	if setErr := cfg.SetParent("feature", trunk); setErr != nil {
+		t.Fatalf("SetParent failed: %v", setErr)
+	}
+	branches, err := cfg.ListTrackedBranches()
+	if err != nil || len(branches) != 1 || branches[0] != "feature" {
+		t.Fatalf("ListTrackedBranches() = %v, %v, want [feature], nil", branches, err)
+	}
+	parent, err := cfg.GetParent("feature")
+	if err != nil || parent != trunk {
+		t.Fatalf("GetParent() = %q, %v, want main, nil", parent, err)
+	}
+	if removeErr := cfg.RemoveParent("feature"); removeErr != nil {
+		t.Fatalf("RemoveParent failed: %v", removeErr)
+	}
+	_, err = cfg.GetParent("feature")
+	if !errors.Is(err, config.ErrBranchNotTracked) {
+		t.Errorf("expected ErrBranchNotTracked after removal, got %v", err)
+	}
 }
 
 func TestGetTrunk_NotInitialized(t *testing.T) {
