@@ -509,7 +509,7 @@ func executePRDecisions(g *git.Git, cfg *config.Config, root *tree.Node, decisio
 				case adopted:
 					fmt.Printf("%s Adopted PR #%d for %s (%s)\n", s.SuccessIcon(), prNum, s.Branch(b.Name), ghClient.PRURL(prNum))
 				default:
-					fmt.Printf("%s Created PR #%d for %s (%s)\n", s.SuccessIcon(), prNum, s.Branch(b.Name), ghClient.PRURL(prNum))
+					fmt.Println(createdPRMessage(s, ghClient, prNum, b.Name))
 				}
 				prURLs = collectSubmitPRURL(prURLs, opts, d.action, prNum, adopted, execErr, ghClient)
 			}
@@ -526,6 +526,11 @@ func executePRDecisions(g *git.Git, cfg *config.Config, root *tree.Node, decisio
 	}
 
 	return nil
+}
+
+func createdPRMessage(s *style.Style, ghClient *github.Client, prNum int, branch string) string {
+	link := s.Hyperlink(fmt.Sprintf("PR #%d", prNum), ghClient.PRURL(prNum))
+	return fmt.Sprintf("%s Created %s for %s", s.SuccessIcon(), link, s.Branch(branch))
 }
 
 // collectSubmitPRURL records only newly created PRs for --web. Updated and
