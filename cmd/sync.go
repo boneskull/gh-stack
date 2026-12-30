@@ -332,13 +332,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 
 		// Update PR base on GitHub
 		if rt.childPR > 0 {
-			if updateErr := gh.UpdatePRBase(rt.childPR, trunk); updateErr != nil {
-				fmt.Printf("%s failed to update PR #%d base: %v\n", s.WarningIcon(), rt.childPR, updateErr)
-			} else {
-				// Persist the new base so the submit publish-prompt knows this
-				// PR is already targeting trunk on its next run.
-				_ = cfg.SetPRBase(rt.childName, trunk) //nolint:errcheck // best effort
-			}
+			retargetPRToTrunk(gh, cfg, rt.childName, rt.childPR, trunk, syncYesFlag, s)
 		}
 
 		// Rebase using --onto if we have a fork point.
@@ -437,6 +431,25 @@ const (
 	mergedActionOrphan
 	mergedActionSkip
 )
+
+// retargetPRToTrunk updates a child PR's base to trunk after its parent was
+// merged. If the PR is a draft that was not already targeting trunk, it offers
+// to mark it ready for review (unless yes is set). The new base is persisted
+// afterward so neither a later sync nor submit asks again.
+func retargetPRToTrunk(gh *github.Client, cfg *config.Config, branch string, prNum int, trunk string, yes bool, s *style.Style) {
+	if err := gh.UpdatePRBase(prNum, trunk); err != nil {
+		fmt.Printf("%s failed to update PR #%d base: %v\n", s.WarningIcon(), prNum, err)
+		return
+	}
+
+	if !yes && isTransitionToTrunk(cfg, branch, trunk) {
+		if pr, err := gh.GetPR(prNum); err == nil && pr.Draft {
+			promptMarkPRReady(gh, prNum, branch, trunk, s)
+		}
+	}
+
+	_ = cfg.SetPRBase(branch, trunk) //nolint:errcheck // best effort
+}
 
 // handleMergedBranch prompts the user for how to handle a merged branch and executes the choice.
 // Returns the action taken. If the user is on the merged branch, it will checkout trunk first.

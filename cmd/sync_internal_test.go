@@ -4,11 +4,16 @@
 package cmd
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/boneskull/gh-stack/internal/git"
+	"github.com/boneskull/gh-stack/internal/github"
 	"github.com/boneskull/gh-stack/internal/style"
 )
 
@@ -116,5 +121,135 @@ func assertBranchDeleted(t *testing.T, g *git.Git, dir string, branch string, cf
 	}
 	if _, err := cfg.GetPR(branch); err == nil {
 		t.Errorf("expected stackPR to be removed after delete, but it is still set for %q", branch)
+	}
+}
+
+// fakePRREST is a minimal github.RESTClient that serves a single PR and
+// records how many GET and PATCH calls were made.
+type fakePRREST struct {
+	draft    bool
+	patchErr error
+	gets     int
+	patches  int
+}
+
+func (f *fakePRREST) Get(_ string, response any) error {
+	f.gets++
+	data, err := json.Marshal(map[string]any{"number": 7, "draft": f.draft})
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, response)
+}
+
+func (f *fakePRREST) Post(string, io.Reader, any) error { return nil }
+
+func (f *fakePRREST) Patch(string, io.Reader, any) error {
+	f.patches++
+	return f.patchErr
+}
+
+// captureStdout returns everything fn writes to os.Stdout.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+	fn()
+	if closeErr := w.Close(); closeErr != nil {
+		t.Fatalf("closing pipe failed: %v", closeErr)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("reading pipe failed: %v", err)
+	}
+	return string(out)
+}
+
+const publishPromptText = "is a draft and now targets"
+
+// TestRetargetPRToTrunkOffersPublishForDraft is a regression test for #131:
+// retargeting a draft child PR to trunk during sync must offer to mark it
+// ready for review, and only once across later sync and submit runs.
+func TestRetargetPRToTrunkOffersPublishForDraft(t *testing.T) {
+	cfg := setupTestRepo(t)
+	s := style.New()
+	rest := &fakePRREST{draft: true}
+	gh := github.NewClientWithREST(rest, "owner", "repo")
+	_ = cfg.SetPRBase("child", "parent") //nolint:errcheck // test setup
+
+	out := captureStdout(t, func() {
+		retargetPRToTrunk(gh, cfg, "child", 7, "main", false, s)
+	})
+	if !strings.Contains(out, publishPromptText) {
+		t.Errorf("expected publish prompt for draft PR, got %q", out)
+	}
+	if rest.patches != 1 {
+		t.Errorf("expected 1 base update, got %d", rest.patches)
+	}
+	if base, _ := cfg.GetPRBase("child"); base != "main" { //nolint:errcheck // empty on error
+		t.Errorf("expected stored PR base %q, got %q", "main", base)
+	}
+
+	out = captureStdout(t, func() {
+		retargetPRToTrunk(gh, cfg, "child", 7, "main", false, s)
+		maybeMarkPRReady(gh, cfg, 7, "child", "main", "main", s)
+	})
+	if strings.Contains(out, publishPromptText) {
+		t.Errorf("expected no second publish prompt, got %q", out)
+	}
+}
+
+func TestRetargetPRToTrunkSkipsPublishPrompt(t *testing.T) {
+	tests := []struct {
+		name  string
+		draft bool
+		yes   bool
+	}{
+		{name: "non-draft PR", draft: false},
+		{name: "yes flag", draft: true, yes: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := setupTestRepo(t)
+			rest := &fakePRREST{draft: tt.draft}
+			gh := github.NewClientWithREST(rest, "owner", "repo")
+			_ = cfg.SetPRBase("child", "parent") //nolint:errcheck // test setup
+
+			out := captureStdout(t, func() {
+				retargetPRToTrunk(gh, cfg, "child", 7, "main", tt.yes, style.New())
+			})
+			if strings.Contains(out, publishPromptText) {
+				t.Errorf("expected no publish prompt, got %q", out)
+			}
+			if base, _ := cfg.GetPRBase("child"); base != "main" { //nolint:errcheck // empty on error
+				t.Errorf("expected stored PR base %q, got %q", "main", base)
+			}
+		})
+	}
+}
+
+func TestRetargetPRToTrunkUpdateFailureKeepsBase(t *testing.T) {
+	cfg := setupTestRepo(t)
+	rest := &fakePRREST{draft: true, patchErr: errors.New("boom")}
+	gh := github.NewClientWithREST(rest, "owner", "repo")
+	_ = cfg.SetPRBase("child", "parent") //nolint:errcheck // test setup
+
+	out := captureStdout(t, func() {
+		retargetPRToTrunk(gh, cfg, "child", 7, "main", false, style.New())
+	})
+	if strings.Contains(out, publishPromptText) {
+		t.Errorf("expected no publish prompt after failed base update, got %q", out)
+	}
+	if rest.gets != 0 {
+		t.Errorf("expected no PR fetch after failed base update, got %d", rest.gets)
+	}
+	if base, _ := cfg.GetPRBase("child"); base != "parent" { //nolint:errcheck // empty on error
+		t.Errorf("expected stored PR base to stay %q, got %q", "parent", base)
 	}
 }
