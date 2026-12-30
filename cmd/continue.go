@@ -101,6 +101,7 @@ func runContinue(cmd *cobra.Command, args []string) error {
 			UpdateOnly:   st.UpdateOnly,
 			OpenWeb:      st.Web,
 			PushOnly:     st.PushOnly,
+			Yes:          st.Yes,
 			Branches:     st.Branches,
 			StashRef:     st.StashRef,
 			Worktrees:    st.Worktrees,
@@ -150,6 +151,7 @@ func runContinue(cmd *cobra.Command, args []string) error {
 			UpdateOnly: st.UpdateOnly,
 			OpenWeb:    st.Web,
 			PushOnly:   st.PushOnly,
+			Yes:        st.Yes,
 		}, s)
 		// Restore stash after submit completes
 		if st.StashRef != "" {

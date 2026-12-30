@@ -71,28 +71,19 @@ func runOrphan(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("branch %q has children; use --force to orphan descendants too", branchName)
 	}
 
-	s := style.New()
-
-	// Orphan descendants if --force
-	if orphanForceFlag {
-		descendants := tree.GetDescendants(node)
-		for _, desc := range descendants {
-			_ = cfg.RemoveParent(desc.Name)    //nolint:errcheck // best effort cleanup
-			_ = cfg.RemovePR(desc.Name)        //nolint:errcheck // best effort cleanup
-			_ = cfg.RemoveForkPoint(desc.Name) //nolint:errcheck // best effort cleanup
-			_ = cfg.RemovePRBase(desc.Name)    //nolint:errcheck // best effort cleanup
-			fmt.Printf("%s Orphaned %s\n", s.SuccessIcon(), s.Branch(desc.Name))
-		}
-	}
-
-	// Orphan the branch
-	_ = cfg.RemoveParent(branchName)    //nolint:errcheck // best effort cleanup
-	_ = cfg.RemovePR(branchName)        //nolint:errcheck // best effort cleanup
-	_ = cfg.RemoveForkPoint(branchName) //nolint:errcheck // best effort cleanup
-	_ = cfg.RemovePRBase(branchName)    //nolint:errcheck // best effort cleanup
-	fmt.Printf("%s Orphaned %s\n", s.SuccessIcon(), s.Branch(branchName))
-
+	orphanBranches(cfg, append(tree.GetDescendants(node), node), style.New())
 	return nil
+}
+
+// orphanBranches removes stack metadata without touching Git refs.
+func orphanBranches(cfg *config.Config, branches []*tree.Node, s *style.Style) {
+	for _, b := range branches {
+		_ = cfg.RemoveParent(b.Name)    //nolint:errcheck // best effort cleanup
+		_ = cfg.RemovePR(b.Name)        //nolint:errcheck // best effort cleanup
+		_ = cfg.RemoveForkPoint(b.Name) //nolint:errcheck // best effort cleanup
+		_ = cfg.RemovePRBase(b.Name)    //nolint:errcheck // best effort cleanup
+		fmt.Printf("%s Orphaned %s\n", s.SuccessIcon(), s.Branch(b.Name))
+	}
 }
 
 func disconnectedNode(cfg *config.Config, branchName string) (*tree.Node, error) {

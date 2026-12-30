@@ -4,6 +4,7 @@ package state_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/boneskull/gh-stack/internal/state"
@@ -121,5 +122,97 @@ func TestSubmitStatePushOnly(t *testing.T) {
 	}
 	if loaded.UpdateOnly {
 		t.Error("expected UpdateOnly to be false")
+	}
+}
+
+func TestSubmitStateYes(t *testing.T) {
+	tests := []struct {
+		name           string
+		st             *state.RestackState
+		legacyJSON     string
+		wantYes        bool
+		wantUpdateOnly bool
+		wantYesKey     bool
+	}{
+		{
+			name: "saved_true",
+			st: &state.RestackState{
+				Current:      "feature-b",
+				Pending:      []string{"feature-c"},
+				OriginalHead: "abc123",
+				Operation:    state.OperationSubmit,
+				UpdateOnly:   true,
+				Yes:          true,
+				Branches:     []string{"feature-a", "feature-b", "feature-c"},
+			},
+			wantYes:        true,
+			wantUpdateOnly: true,
+			wantYesKey:     true,
+		},
+		{
+			name: "saved_false_omitted",
+			st: &state.RestackState{
+				Current:      "feature-b",
+				Pending:      []string{"feature-c"},
+				OriginalHead: "abc123",
+				Operation:    state.OperationSubmit,
+				Branches:     []string{"feature-a", "feature-b", "feature-c"},
+			},
+			wantYes:    false,
+			wantYesKey: false,
+		},
+		{
+			name: "legacy_missing_yes_defaults_false",
+			legacyJSON: `{
+  "current": "feature-b",
+  "pending": ["feature-c"],
+  "original_head": "abc123",
+  "operation": "submit",
+  "update_only": true,
+  "branches": ["feature-a", "feature-b", "feature-c"]
+}`,
+			wantYes:        false,
+			wantUpdateOnly: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gitDir := filepath.Join(t.TempDir(), ".git")
+			if err := os.MkdirAll(gitDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(gitDir, "STACK_CASCADE_STATE")
+			if tt.legacyJSON != "" {
+				if err := os.WriteFile(statePath, []byte(tt.legacyJSON), 0644); err != nil {
+					t.Fatalf("WriteFile failed: %v", err)
+				}
+			} else {
+				if err := state.Save(gitDir, tt.st); err != nil {
+					t.Fatalf("Save failed: %v", err)
+				}
+				raw, err := os.ReadFile(statePath)
+				if err != nil {
+					t.Fatalf("ReadFile failed: %v", err)
+				}
+				if got := strings.Contains(string(raw), `"yes"`); got != tt.wantYesKey {
+					t.Errorf("JSON contains yes = %v, want %v:\n%s", got, tt.wantYesKey, raw)
+				}
+			}
+
+			loaded, err := state.Load(gitDir)
+			if err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			if loaded.Operation != state.OperationSubmit {
+				t.Errorf("Operation = %q, want %q", loaded.Operation, state.OperationSubmit)
+			}
+			if loaded.Yes != tt.wantYes {
+				t.Errorf("Yes = %v, want %v", loaded.Yes, tt.wantYes)
+			}
+			if loaded.UpdateOnly != tt.wantUpdateOnly {
+				t.Errorf("UpdateOnly = %v, want %v", loaded.UpdateOnly, tt.wantUpdateOnly)
+			}
+		})
 	}
 }

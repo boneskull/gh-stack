@@ -126,7 +126,7 @@ func runRestack(cmd *cobra.Command, args []string) error {
 
 // RestackOptions configures the behaviour of doRestackWithState.
 //
-// The submit-specific fields (UpdateOnly, OpenWeb, PushOnly, Branches) are
+// The submit-specific fields (UpdateOnly, OpenWeb, PushOnly, Yes, Branches) are
 // only meaningful when Operation is state.OperationSubmit; they are persisted
 // to restack state so that the push/PR phases can be resumed after a conflict.
 type RestackOptions struct {
@@ -142,6 +142,9 @@ type RestackOptions struct {
 	OpenWeb bool
 	// PushOnly skips the PR creation/update phase entirely. Submit-only.
 	PushOnly bool
+	// Yes auto-generates PR details, orphans closed/merged PR subtrees, and
+	// skips interactive prompts during the submit PR phase. Submit-only.
+	Yes bool
 	// Branches is the complete list of branch names being submitted, used
 	// to rebuild the full set for push/PR phases after restack completes.
 	// Submit-only. Mirrors state.RestackState.Branches.
@@ -316,6 +319,7 @@ func doRestackWithState(g *git.Git, cfg *config.Config, branches []*tree.Node, o
 				UpdateOnly:   opts.UpdateOnly,
 				Web:          opts.OpenWeb,
 				PushOnly:     opts.PushOnly,
+				Yes:          opts.Yes,
 				Branches:     opts.Branches,
 				StashRef:     opts.StashRef,
 				Worktrees:    opts.Worktrees,
