@@ -8,8 +8,8 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/huh"
+	"charm.land/bubbles/v2/key"
+	"charm.land/huh/v2"
 	"github.com/cli/go-gh/v2/pkg/prompter"
 	"github.com/cli/go-gh/v2/pkg/term"
 	"github.com/cli/safeexec"
@@ -63,7 +63,18 @@ func InputWithSkip(title, description, defaultValue string) (string, bool, error
 	}
 
 	value := defaultValue
+	err := newInputWithSkipForm(title, description, &value).Run()
+	if errors.Is(err, huh.ErrUserAborted) {
+		return "", true, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("failed to read input: %w", err)
+	}
 
+	return value, false, nil
+}
+
+func newInputWithSkipForm(title, description string, value *string) *huh.Form {
 	// Build a keymap that treats both ctrl+c and esc as "quit/skip".
 	// huh's default keymap only binds ctrl+c to Quit, leaving esc unhandled
 	// at the form level, so ESC would otherwise do nothing.
@@ -76,21 +87,11 @@ func InputWithSkip(title, description, defaultValue string) (string, bool, error
 	input := huh.NewInput().
 		Title(title).
 		Description(description).
-		Value(&value)
+		Value(value)
 
-	err := huh.NewForm(huh.NewGroup(input)).
+	return huh.NewForm(huh.NewGroup(input)).
 		WithShowHelp(false).
-		WithKeyMap(km).
-		Run()
-
-	if errors.Is(err, huh.ErrUserAborted) {
-		return "", true, nil
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("failed to read input: %w", err)
-	}
-
-	return value, false, nil
+		WithKeyMap(km)
 }
 
 // Confirm prompts the user for a yes/no confirmation.
